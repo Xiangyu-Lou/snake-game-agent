@@ -147,6 +147,26 @@ class PlanConfig:
     stall_tries: int = 32
     """Searches for the transition's waiting path per decision, each breaking its ties at random; the
     longest path found is kept (:func:`~snake_agent.certify.stall`)."""
+    rescue: int = 0
+    """When no plan keeps a survival certificate, search for a path to the fruit that does
+    (:func:`~snake_agent.fast.safe_path`), with this many steps per search (0: no search). Such a path
+    reaches the fruit when the body beside it has moved away on both sides, often after hundreds of
+    moves through cells vacated on the way."""
+    rescue_tries: int = 8
+    """Restarts of the rescue search, each breaking its ties at random."""
+    exposure: float = 0.0
+    """From this share of the board free down, the guard keeps, among the plans with a survival
+    certificate, those with the fewest free cells where the next fruit would leave no sure way on
+    (:func:`~snake_agent.fast.exposed`), and a waiting move only if its certificate avoids the fruit;
+    0 never does."""
+    tidy: float = 0.0
+    """From this share of the board free down, the plans include walks along the survival certificate's
+    loop that take in the cells beside it and move single cells off it toward partners
+    (:func:`~snake_agent.fast.tidy_walk`); 0 never does."""
+    tidy_tries: int = 1
+    """Walks per combination of their options, per decision."""
+    tidy_skips: int = 1
+    """Corners where a walk could eat a fruit off the loop that it may pass up, for more walks."""
 
 
 SELF_PLAY = PlanConfig(explore=0.1)
@@ -362,6 +382,28 @@ def _candidates(
             if later[fruit] > 0:
                 rest = fast.shortest_paths(later, nbr, fruit, 1, generator)[0]
                 add(np.concatenate([loop[:wait], rest]), wait)
+    if config.tidy and state.free_cells <= config.tidy * state.num_cells:
+        walk_budget = 2 * state.num_cells if budget is None else min(budget, 2 * state.num_cells)
+        for _ in range(config.tidy_tries):
+            for absorb in (True, False):
+                for flip in (1, 2, 0):
+                    for skip in range(config.tidy_skips + 1):
+                        walk = fast.tidy_walk(
+                            release,
+                            view.body,
+                            nbr,
+                            width,
+                            head,
+                            view.heading,
+                            fruit,
+                            walk_budget,
+                            absorb,
+                            flip,
+                            skip,
+                            generator,
+                        )
+                        if len(walk):
+                            add(walk, 0)
     return list(plans.values())
 
 
@@ -546,6 +588,33 @@ def _plans(state: GameState, view: _View, paths: Sequence[Sequence[int]], rules:
     return list(plans.values())
 
 
+def _rescue(
+    state: GameState, view: _View, rules: Rules, config: PlanConfig, rng: random.Random
+) -> Plan | None:
+    """A plan to the fruit whose afterstate keeps a survival certificate, found by search
+    (:func:`~snake_agent.fast.safe_path`) within the fruit timeout; None if none is found."""
+    width = state.width
+    fruit = state.fruit[1] * width + state.fruit[0]
+    left = rules.moves_left(state)
+    most = 2 * state.num_cells if left is None else min(left, 2 * state.num_cells)
+    path = fast.safe_path(
+        view.release,
+        view.nbr,
+        view.head,
+        view.heading,
+        view.length,
+        fruit,
+        most,
+        config.rescue,
+        config.rescue_tries,
+        fast.generator(rng.getrandbits(32)),
+    )
+    if not len(path):
+        return None
+    cells = path.tolist()
+    return Plan(tuple(cells), afterstate(state, cells))
+
+
 def _certified_prefix(view: _View, path: Sequence[int], most: int) -> list[int]:
     """The longest of the first half, quarter, eighth... of ``path`` (a waiting path, which eats nothing),
     at most ``most`` moves, after which the snake has a survival certificate; empty if none has."""
@@ -657,15 +726,51 @@ def decide(
     arrays = [view.after(p.cells) for p in plans]  # each afterstate's release, head and heading
     if holds is None:
         holds = _waits(state, view, rules)
-    if config.guard and _comfortable(state, rules, plans):
+    if config.guard:
         safe = [
             p.after.won or fast.certificate(r, nbr, h, d) for p, (r, h, d) in zip(plans, arrays, strict=True)
         ]
-        safe_holds = [w for w in holds if w[0].certified]
-        if any(safe) or safe_holds:
+        if config.rescue and not any(safe) and not seeks_certificate(state, config):
+            found = _rescue(state, view, rules, config, rng)
+            if found is not None:
+                plans, arrays, safe = plans + [found], arrays + [view.after(found.cells)], safe + [True]
+        late = config.exposure and state.free_cells <= config.exposure * state.num_cells
+        if _comfortable(state, rules, plans):
+            safe_holds = [w for w in holds if w[0].certified]
+            if late:  # a waiting move's certificate must not run through the fruit, which would eat it
+                width = state.width
+                fruit = state.fruit[1] * width + state.fruit[0]
+                safe_holds = [
+                    w
+                    for w in safe_holds
+                    if fast.certificate_step(
+                        w[1],
+                        nbr,
+                        w[0].state.head[1] * width + w[0].state.head[0],
+                        int(w[0].state.direction),
+                        fruit,
+                    )
+                    >= 0
+                ]
+            if any(safe) or safe_holds:
+                plans = [p for p, ok in zip(plans, safe, strict=True) if ok]
+                arrays = [a for a, ok in zip(arrays, safe, strict=True) if ok]
+                holds = safe_holds
+        elif config.rescue and any(safe):  # the timeout near: a certified plan still beats the others
             plans = [p for p, ok in zip(plans, safe, strict=True) if ok]
             arrays = [a for a, ok in zip(arrays, safe, strict=True) if ok]
-            holds = safe_holds
+            holds = []
+        if late and len(plans) > 1 and any(safe):  # the fewest cells where the next fruit would trap it
+            seed = rng.getrandbits(32)
+            counts = [
+                0
+                if p.after.won
+                else int(fast.exposed(r, nbr, h, d, view.length + 1, 2, fast.generator(seed)))
+                for p, (r, h, d) in zip(plans, arrays, strict=True)
+            ]
+            least = min(counts)
+            plans = [p for p, c in zip(plans, counts, strict=True) if c == least]
+            arrays = [a for a, c in zip(arrays, counts, strict=True) if c == least]
     if not plans and len(holds) <= 1:  # forced, or every move collides or times out
         return Decision(None, holds[0][0].action if holds else RelativeAction.STRAIGHT)
     afters = [p.after for p in plans]
@@ -937,7 +1042,14 @@ class _Game:
         )
 
     def examples(
-        self, beta: float, moves_lambda: float, size: int, cycle: bool, arrival: bool, horizon: int = 0
+        self,
+        beta: float,
+        moves_lambda: float,
+        size: int,
+        cycle: bool,
+        arrival: bool,
+        horizon: int = 0,
+        structure: bool = False,
     ) -> list[tuple]:
         """The game's decision states and afterstates as example rows (see
         :func:`snake_agent.selfplay._to_examples`).
@@ -974,7 +1086,7 @@ class _Game:
                 continue
             rows.append(
                 (
-                    encode(state, self.rules, size, cycle=cycle, arrival=arrival),
+                    encode(state, self.rules, size, cycle=cycle, arrival=arrival, structure=structure),
                     _frame_width(state),
                     (False, False, False),
                     np.zeros(3),
@@ -993,7 +1105,15 @@ class _Game:
             win = following.get(self.eats[k] + 1)
             rows.append(
                 (
-                    encode(after, self.rules, size, afterstate=True, cycle=cycle, arrival=arrival),
+                    encode(
+                        after,
+                        self.rules,
+                        size,
+                        afterstate=True,
+                        cycle=cycle,
+                        arrival=arrival,
+                        structure=structure,
+                    ),
                     _frame_width(after),
                     (False, False, False),
                     np.zeros(3),
@@ -1048,6 +1168,9 @@ def play(
     arrival: bool = False,
     max_examples: int = 0,
     horizon: int = 0,
+    structure: bool = False,
+    teacher: Evaluator | None = None,
+    teacher_options: int = 0,
 ) -> tuple[list[GameSummary], Examples | None]:
     """Play a game of the plan agent from each start, all at once, and return their summaries and examples.
 
@@ -1059,6 +1182,12 @@ def play(
     expects), their moves targets over ``horizon`` fruits if the network looks that far
     (:meth:`_Game.examples`). Each summary keeps a uniform sample of ``samples`` of its game's states for
     mid-game starts.
+
+    With a ``teacher``, up to ``teacher_options`` of the plans of each decision, drawn at random, give
+    examples too: what the teacher says of their afterstates is their target, played or not (its moves
+    values only if it looks as far as ``horizon``). So the network learns the values of the plans the game
+    did not take. Waiting options get none: a game that waits decides again at every move, and would
+    flood the examples with them. A game keeps a uniform sample of ``max_examples`` such examples too.
     """
     if not rules.fruit_timeout:
         raise ValueError("self-play needs the fruit timeout, which turns loops into losses")
@@ -1070,6 +1199,9 @@ def play(
         _Game(s, rules, config, agent, random.Random(int(rng.integers(1 << 62))), samples, max_examples)
         for s, agent in zip(starts, agents, strict=True)
     ]
+    size = size or max(max(s.state.width, s.state.height) for s in starts)
+    picker = random.Random(int(rng.integers(1 << 62)))
+    labels = {id(game): _Reservoir(max_examples or None, picker) for game in games}
     waiting = games
     while waiting:
         asking, queries, counts = [], [], []
@@ -1085,8 +1217,55 @@ def play(
             for game, count in zip(asking, counts, strict=True):
                 game.prediction = prediction.part(offset, offset + count)
                 offset += count
+            if teacher is not None and teacher_options:
+                picks: list[int] = []
+                owners: list[int] = []
+                offset = 0
+                for game, count in zip(asking, counts, strict=True):
+                    plans = [i for i in range(offset, offset + count) if queries[i].afterstate]
+                    chosen = picker.sample(plans, min(teacher_options, len(plans)))
+                    picks += chosen
+                    owners += [id(game)] * len(chosen)
+                    offset += count
+                if picks:
+                    said = (
+                        prediction.take(picks)
+                        if teacher is evaluator
+                        else teacher([queries[i] for i in picks])
+                    )
+                    for r, (i, owner) in enumerate(zip(picks, owners, strict=True)):
+                        labels[owner].offer(
+                            (queries[i], float(said.win[r]), float(said.moves[r]), said.horizon == horizon)
+                        )
         waiting = asking
-    size = size or max(max(s.state.width, s.state.height) for s in starts)
-    rows = [row for game in games for row in game.examples(beta, moves_lambda, size, cycle, arrival, horizon)]
+    rows = [
+        row
+        for game in games
+        for row in game.examples(beta, moves_lambda, size, cycle, arrival, horizon, structure)
+    ]
+    rows += [
+        (
+            encode(
+                query.state,
+                query.rules,
+                size,
+                afterstate=True,
+                cycle=cycle,
+                arrival=arrival,
+                structure=structure,
+            ),
+            _frame_width(query.state),
+            (False, False, False),
+            np.zeros(3),
+            False,
+            win,
+            moves,
+            has_moves,
+            Label.AFTERSTATE,
+            query.state.free_cells,
+        )
+        for game in games
+        for query, win, moves, has_moves in labels[id(game)].items
+    ]
     summaries = [game.summary() for game in games]
     return summaries, _to_examples(rows) if rows else None

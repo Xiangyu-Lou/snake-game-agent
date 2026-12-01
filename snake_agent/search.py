@@ -122,6 +122,10 @@ class Prediction:
         """The evaluations of queries ``start`` to ``stop`` (excluded)."""
         return Prediction(self.logits[start:stop], self.win[start:stop], self.moves[start:stop], self.horizon)
 
+    def take(self, rows: Sequence[int]) -> Prediction:
+        """The evaluations of the queries ``rows``."""
+        return Prediction(self.logits[rows], self.win[rows], self.moves[rows], self.horizon)
+
 
 Evaluator = Callable[[Sequence[Query]], Prediction]
 """Evaluates a batch of queries, for example with the network."""

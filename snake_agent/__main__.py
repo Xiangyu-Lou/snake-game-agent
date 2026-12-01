@@ -188,6 +188,11 @@ def plan_config(args: argparse.Namespace, explore: float = 0.0):
         stall=args.stall,
         stall_budget=args.stall_budget,
         stall_tries=args.stall_tries,
+        rescue=args.rescue,
+        rescue_tries=args.rescue_tries,
+        exposure=args.exposure,
+        tidy=args.tidy,
+        tidy_tries=args.tidy_tries,
     )
 
 
@@ -238,6 +243,7 @@ def train_network(args: argparse.Namespace) -> int:
             heads=args.heads,
             patch=args.patch,
             horizon=args.horizon,
+            structure=args.structure,
         ),
         workers=args.workers,
         seed=args.seed,
@@ -249,8 +255,11 @@ def train_network(args: argparse.Namespace) -> int:
         eval_relative_unit=args.eval_relative_unit,
         eval_confident=args.eval_confident,
         eval_win_unit=args.eval_win_unit,
+        teacher_generations=args.teacher_generations,
+        teacher_share=args.teacher_share,
+        teacher_options=args.teacher_options,
     )
-    train(config, args.out, device=args.device or _default_device(), init=args.init)
+    train(config, args.out, device=args.device or _default_device(), init=args.init, teacher=args.teacher)
     return 0
 
 
@@ -488,6 +497,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=0,
         help="plans: the moves head counts the moves to eat this many more fruits (0: to the end)",
     )
+    tr.add_argument(
+        "--structure",
+        action="store_true",
+        help="plans: the inputs include the survival certificate's loop and the colours of the chessboard",
+    )
     tr.add_argument("--workers", type=int, default=8, help="self-play and evaluation processes")
     tr.add_argument("--seed", type=int, default=0, help="run seed (selects the training seeds)")
     tr.add_argument("--eval-every", type=int, default=10, help="assess every this many generations")
@@ -504,6 +518,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     tr.add_argument("--device", help="torch device for training (default: cuda if available, else cpu)")
     tr.add_argument("--init", help="start from this checkpoint's weights (a model.pt written by train)")
+    tr.add_argument("--teacher", help="plans: a checkpoint that teaches the first --teacher-generations")
+    tr.add_argument(
+        "--teacher-generations",
+        type=int,
+        default=0,
+        help="plans: generations taught by the teacher, the network learning from them (default: 0)",
+    )
+    tr.add_argument(
+        "--teacher-share",
+        type=float,
+        default=1.0,
+        help="plans: share of a taught generation's games the teacher plays (default: 1)",
+    )
+    tr.add_argument(
+        "--teacher-options",
+        type=int,
+        default=0,
+        help="plans: plans per decision, played or not, whose teacher's values are targets (default: 0)",
+    )
     tr.set_defaults(run=train_network)
 
     asm = commands.add_parser("assess", help="assess a trained network against the gates (needs PyTorch)")
@@ -661,6 +694,33 @@ def _plan_arguments(parser: argparse.ArgumentParser) -> None:
         type=int,
         default=32,
         help="plans: searches for the transition's waiting path per decision (default: 32)",
+    )
+    parser.add_argument(
+        "--rescue",
+        type=int,
+        default=0,
+        help="plans: steps of each search for a path to the fruit that keeps a survival certificate, when "
+        "no plan does (default: 0, no search)",
+    )
+    parser.add_argument(
+        "--rescue-tries", type=int, default=8, help="plans: restarts of that search (default: 8)"
+    )
+    parser.add_argument(
+        "--exposure",
+        type=float,
+        default=0.0,
+        help="plans: from this share of the board free down, prefer the plans after which the next fruit "
+        "could trap the snake in the fewest cells (default: 0, never)",
+    )
+    parser.add_argument(
+        "--tidy",
+        type=float,
+        default=0.0,
+        help="plans: from this share of the board free down, the plans include walks along the survival "
+        "certificate's loop that take in the cells beside it (default: 0, never)",
+    )
+    parser.add_argument(
+        "--tidy-tries", type=int, default=1, help="plans: walks per combination of their options (default: 1)"
     )
 
 

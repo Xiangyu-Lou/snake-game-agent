@@ -579,6 +579,442 @@ def moved_release(release, entered, length):
     return out
 
 
+# ------------------------------------------------------- free play's endgame
+@kernel
+def step_direction(nbr, cell, nxt):
+    """The direction from ``cell`` to the neighbouring ``nxt`` (-1 if they are not neighbours)."""
+    for d in range(4):
+        if nbr[cell, d] == nxt:
+            return d
+    return -1
+
+
+@kernel
+def certificate_step(release, nbr, head, heading, avoid):
+    """The first move of the survival certificate's loop (:func:`certificate_loop`) through free cells
+    other than ``avoid``; -1 without such a certificate."""
+    cells = release.shape[0]
+    parent = np.full(cells, -2, np.int64)
+    parent[head] = -1
+    reverse = (heading + 2) % 4
+    frontier = np.empty(cells, np.int64)
+    layer = np.empty(cells, np.int64)
+    frontier[0] = head
+    size, t = 1, 1
+    while size:
+        count = 0
+        for i in range(size):
+            cell = frontier[i]
+            for d in range(4):
+                nxt = nbr[cell, d]
+                if nxt < 0 or nxt == avoid or (cell == head and d == reverse):
+                    continue
+                r = release[nxt]
+                if r > 0:
+                    if r <= t:
+                        if cell == head:
+                            return nxt
+                        c = cell
+                        while parent[c] != head:
+                            c = parent[c]
+                        return c
+                elif parent[nxt] == -2:
+                    parent[nxt] = cell
+                    layer[count] = nxt
+                    count += 1
+        frontier, layer = layer, frontier
+        size = count
+        t += 1
+    return -1
+
+
+@kernel
+def exposed(release, nbr, head, heading, length, tries, state):
+    """The free cells where the next fruit would leave the snake no sure way on: it could neither eat it
+    by one of ``tries`` shortest paths (ties broken at random) keeping a survival certificate, nor keep a
+    certificate that never enters the fruit's cell while it waits."""
+    cells = release.shape[0]
+    time = arrival(release, nbr, head, heading, -1)
+    count = 0
+    for c in range(cells):
+        if release[c] != 0 or c == head:
+            continue
+        if certificate_step(release, nbr, head, heading, c) >= 0:
+            continue
+        reach = time[c]
+        safe = False
+        if reach > 0:
+            if length + 1 == cells:
+                safe = True
+            else:
+                paths = shortest_paths(time, nbr, c, tries, state)
+                for p in range(tries):
+                    before = paths[p, reach - 2] if reach > 1 else head
+                    after = after_release(release, paths[p], length)
+                    if certificate(after, nbr, c, step_direction(nbr, before, c)):
+                        safe = True
+                        break
+        if not safe:
+            count += 1
+    return count
+
+
+@kernel
+def safe_path(release, nbr, head, heading, length, fruit, most, budget, tries, state):
+    """A path to ``fruit`` of at most ``most`` moves, through free cells and cells vacated in time, whose
+    afterstate keeps a survival certificate: a depth-first search that tries the moves nearer the fruit
+    first (ties at random), in ``tries`` restarts of at most ``budget`` steps each. Empty if none is
+    found. The path never enters a cell twice, nor the fruit before its end."""
+    cells = release.shape[0]
+    # distances to the fruit avoiding the head's cell: a lower bound on the moves of any path
+    far = np.full(cells, -1, np.int64)
+    far[fruit] = 0
+    queue = np.empty(cells, np.int64)
+    queue[0] = fruit
+    lo, hi = 0, 1
+    while lo < hi:
+        cell = queue[lo]
+        lo += 1
+        for d in range(4):
+            nxt = nbr[cell, d]
+            if nxt >= 0 and far[nxt] < 0 and nxt != head:
+                far[nxt] = far[cell] + 1
+                queue[hi] = nxt
+                hi += 1
+    path = np.empty(most + 1, np.int64)
+    options = np.empty((most + 1, 4), np.int64)
+    counts = np.zeros(most + 1, np.int64)
+    used = np.zeros(cells, np.bool_)
+    for _ in range(tries):
+        steps = 0
+        depth = 0
+        used[:] = False
+        counts[0] = -1
+        while depth >= 0 and steps < budget:
+            steps += 1
+            cell = head if depth == 0 else path[depth - 1]
+            if counts[depth] < 0:  # list the moves from here, nearest the fruit first
+                m = 0
+                for d in range(4):
+                    nxt = nbr[cell, d]
+                    if nxt < 0 or used[nxt] or nxt == head or (depth == 0 and d == (heading + 2) % 4):
+                        continue
+                    if far[nxt] < 0 or depth + 1 + far[nxt] > most or release[nxt] > depth + 1:
+                        continue
+                    options[depth, m] = nxt
+                    m += 1
+                for i in range(1, m):  # insertion sort by distance, ties at random
+                    j = i
+                    while j > 0 and (
+                        far[options[depth, j]] < far[options[depth, j - 1]]
+                        or (far[options[depth, j]] == far[options[depth, j - 1]] and below(state, 2) == 0)
+                    ):
+                        options[depth, j], options[depth, j - 1] = options[depth, j - 1], options[depth, j]
+                        j -= 1
+                counts[depth] = m
+            if counts[depth] == 0:  # backtrack
+                depth -= 1
+                if depth >= 0:
+                    used[path[depth]] = False
+                continue
+            counts[depth] -= 1
+            nxt = options[depth, 0]
+            for i in range(counts[depth]):
+                options[depth, i] = options[depth, i + 1]
+            if nxt == fruit:
+                path[depth] = nxt
+                after = after_release(release, path[: depth + 1], length)
+                d = step_direction(nbr, cell, nxt)
+                if length + 1 == cells or certificate(after, nbr, nxt, d):
+                    return path[: depth + 1].copy()
+                continue
+            path[depth] = nxt
+            used[nxt] = True
+            depth += 1
+            counts[depth] = -1
+    return np.empty(0, np.int64)
+
+
+@kernel
+def long_loop(release, body, nbr, head, heading):
+    """A closed loop of the snake as long as a shortest path allows: as :func:`certificate_loop`, but of all
+    the segments a shortest path through free cells can enter in time, the one nearest the tail, so that
+    the loop leaves out as little of the body as it can. :func:`certificate_loop` stops at the first
+    segment it can enter, and a corridor beside the body, cells away from the tail, looks full of holes."""
+    cells = release.shape[0]
+    parent = np.full(cells, -2, np.int64)
+    parent[head] = -1
+    reverse = (heading + 2) % 4
+    frontier = np.empty(cells, np.int64)
+    layer = np.empty(cells, np.int64)
+    frontier[0] = head
+    size, t = 1, 1
+    length = body.shape[0]
+    best_r, best_cell = cells + 1, -1
+    while size:
+        count = 0
+        for i in range(size):
+            cell = frontier[i]
+            for d in range(4):
+                nxt = nbr[cell, d]
+                if nxt < 0 or (cell == head and d == reverse):
+                    continue
+                r = release[nxt]
+                if r > 0:
+                    if r <= t and r < best_r:
+                        best_r, best_cell = r, cell
+                elif parent[nxt] == -2:
+                    parent[nxt] = cell
+                    layer[count] = nxt
+                    count += 1
+        frontier, layer = layer, frontier
+        size = count
+        t += 1
+    if best_cell < 0:
+        return np.empty(0, np.int64)
+    k = length - best_r
+    steps = 0
+    c = best_cell
+    while c != head:
+        steps += 1
+        c = parent[c]
+    loop = np.empty(steps + k + 1, np.int64)
+    c = best_cell
+    for j in range(steps - 1, -1, -1):
+        loop[j] = c
+        c = parent[c]
+    for j in range(k + 1):
+        loop[steps + j] = body[k - j]
+    return loop
+
+
+@kernel
+def _other_colour(holes, count, cell, width):
+    """The grid distance from ``cell`` to the nearest of the first ``count`` ``holes`` of the other colour
+    of the chessboard (a large number if there is none)."""
+    x, y = cell % width, cell // width
+    colour = (x + y) & 1
+    best = 1 << 20
+    for i in range(count):
+        cx, cy = holes[i] % width, holes[i] // width
+        if (cx + cy) & 1 != colour:
+            d = abs(cx - x) + abs(cy - y)
+            if d < best:
+                best = d
+    return best
+
+
+@kernel
+def _absorbed(loop, head, nbr, width, on):
+    """Mark in ``on`` the cells of ``loop`` and the cells it can take in, two at a time: a step ``u -> v``
+    becoming ``u -> u' -> v' -> v``, ``u'`` and ``v'`` beside it, off the loop so far."""
+    cells = on.shape[0]
+    following = np.full(cells, -1, np.int64)
+    on[head] = True
+    previous = head
+    for c in loop:
+        following[previous] = c
+        on[c] = True
+        previous = c
+    size = loop.shape[0]
+    changed = True
+    while changed:
+        changed = False
+        for u in range(cells):
+            v = following[u]
+            if v < 0:
+                continue
+            d = direction(width, u, v)
+            for k in (1, 3):
+                side = (d + k) % 4
+                a, b = nbr[u, side], nbr[v, side]
+                if a >= 0 and b >= 0 and not on[a] and not on[b]:
+                    following[u] = a
+                    following[a] = b
+                    following[b] = v
+                    on[a] = True
+                    on[b] = True
+                    size += 2
+                    changed = True
+                    break
+    return size
+
+
+@kernel
+def loop_structure(release, body, nbr, width, head, heading):
+    """The snake's loop as the network sees it: :func:`long_loop` with all it can take in, two cells at a
+    time (:func:`_absorbed`), as ``(off, partner, slack, holes, cost, singles)``.
+
+    ``off`` marks the cells left off the loop, and ``partner`` holds each one's distance to the nearest cell
+    off the loop of the other colour of the chessboard (0 if there is none). A cell off the loop can only
+    join it beside such a partner. ``slack`` counts the cells of the loop beyond the body, ``holes`` the cells
+    off it (none: the loop is a Hamiltonian cycle that holds the body in order), ``singles`` those without a
+    partner next to them, and ``cost`` adds up how far those are from theirs. All zero, ``holes`` all the
+    free cells, without a loop."""
+    cells = release.shape[0]
+    on = np.zeros(cells, np.bool_)
+    partner = np.zeros(cells, np.int64)
+    loop = long_loop(release, body, nbr, head, heading)
+    if loop.shape[0] == 0:
+        return ~on, partner, 0, cells - body.shape[0], 0, 0
+    size = _absorbed(loop, head, nbr, width, on)
+    holes = np.empty(cells, np.int64)
+    count = 0
+    for c in range(cells):
+        if not on[c]:
+            holes[count] = c
+            count += 1
+    cost, singles = 0, 0
+    for i in range(count):
+        c = holes[i]
+        near = 0
+        for d in range(4):
+            n = nbr[c, d]
+            if n >= 0 and not on[n]:
+                near = 1
+                break
+        if near == 0:
+            found = _other_colour(holes, count, c, width)
+            if found < 1 << 20:
+                near = found
+                cost += near - 1
+            singles += 1
+        partner[c] = near
+    return ~on, partner, size - body.shape[0], count, cost, singles
+
+
+@kernel
+def tidy_walk(release, body, nbr, width, head, heading, fruit, budget, absorb, flip, skip, state):
+    """:func:`_walk`'s path if it gets to ``fruit``, else empty."""
+    path = _walk(release, body, nbr, width, head, heading, fruit, budget, absorb, flip, skip, state)
+    if path.shape[0] == 0 or path[-1] != fruit:
+        return np.empty(0, np.int64)
+    return path
+
+
+@kernel
+def _walk(release, body, nbr, width, head, heading, fruit, budget, absorb, flip, skip, state):
+    """A path to ``fruit`` along the snake's loop (:func:`long_loop`) that tidies what lies beside it, at
+    most ``budget`` moves (it may circle the loop more than once); the ``budget`` moves it made if it does
+    not get there, empty without a loop.
+
+    The head follows the loop. With ``absorb``, a step ``u -> v`` becomes ``u -> u' -> v' -> v`` when ``u'``
+    and ``v'`` beside it are off the loop and free in time: the loop takes in two cells. Some cells stay off
+    the loop however much it takes in (:func:`_absorbed`): with ``flip``, a corner ``a -> b -> c`` becomes
+    ``a -> h -> c`` when ``h``, the fourth cell of their 2x2 block, is such a cell, free in time, and ``b``
+    lies nearer than ``h`` to another such cell of the other colour (with ``flip`` 2, or as near, half the
+    time): the cell off the loop moves to ``b``, toward a partner. Neither ever makes the head collide: a
+    detour only delays what comes after it, and a corner keeps the loop's length.
+
+    The walk eats the fruit on the loop when it gets there, a fruit off it as one of the two cells it takes
+    in, or at a corner if the loop holds a free cell to spare, after passing up ``skip`` such corners."""
+    cells = release.shape[0]
+    length = body.shape[0]
+    loop = long_loop(release, body, nbr, head, heading)
+    if loop.shape[0] == 0 or budget <= 0:
+        return np.empty(0, np.int64)
+    closed = np.zeros(cells, np.bool_)
+    _absorbed(loop, head, nbr, width, closed)
+    holes = np.empty(cells, np.int64)
+    count = 0
+    for c in range(cells):
+        if not closed[c]:
+            holes[count] = c
+            count += 1
+    following = np.full(cells, -1, np.int64)
+    on = np.zeros(cells, np.bool_)
+    on[head] = True
+    previous = head
+    for c in loop:
+        following[previous] = c
+        on[c] = True
+        previous = c
+    size = loop.shape[0]
+    available = release.copy()
+    path = np.empty(budget, np.int64)
+    t = 0
+    cur = head
+    while t < budget:
+        b = following[cur]
+        if b == fruit:
+            path[t] = b
+            return path[: t + 1].copy()
+        d = direction(width, cur, b)
+        first = (d + 1) % 4 if _next(state) & 1 else (d + 3) % 4
+        changed = False
+        for k in range(2):
+            side = first if k == 0 else (first + 2) % 4
+            u1, v1 = nbr[cur, side], nbr[b, side]
+            if u1 < 0 or v1 < 0 or on[u1] or on[v1]:
+                continue
+            if available[u1] > t + 1 or available[v1] > t + 2:
+                continue
+            if u1 == fruit:
+                path[t] = u1
+                return path[: t + 1].copy()
+            if v1 == fruit:
+                if t + 2 > budget:
+                    continue
+                path[t] = u1
+                path[t + 1] = v1
+                return path[: t + 2].copy()
+            if absorb:
+                following[cur] = u1
+                following[u1] = v1
+                following[v1] = b
+                on[u1] = True
+                on[v1] = True
+                size += 2
+                i = 0
+                while i < count:
+                    if holes[i] == u1 or holes[i] == v1:
+                        count -= 1
+                        holes[i] = holes[count]
+                    else:
+                        i += 1
+                changed = True
+                break
+        if changed:
+            continue
+        c = following[b]
+        for k in range(4):
+            h = nbr[cur, k]
+            if h < 0 or on[h] or available[h] > t + 1 or step_direction(nbr, h, c) < 0:
+                continue
+            if h == fruit:
+                if size > length:  # the loop holds a free cell to spare: eat at the corner
+                    if skip > 0:
+                        skip -= 1
+                        continue
+                    path[t] = h
+                    return path[: t + 1].copy()
+                continue
+            if not flip:
+                continue
+            i = 0
+            while i < count and holes[i] != h:
+                i += 1
+            if i == count:  # the walk will take it in
+                continue
+            holes[i], holes[count - 1] = holes[count - 1], h
+            before = _other_colour(holes, count - 1, h, width)
+            after = _other_colour(holes, count - 1, b, width)
+            if after < before or (flip == 2 and after == before and _next(state) & 1):
+                holes[count - 1] = b
+                following[cur] = h
+                following[h] = c
+                on[h] = True
+                on[b] = False
+                following[b] = -1
+                b = h
+                break
+        path[t] = b
+        t += 1
+        available[b] = t + length
+        cur = b
+    return path
+
+
 # -------------------------------------------------------------- the certificate
 @kernel
 def requirements(gate, cross, side, body, edges):

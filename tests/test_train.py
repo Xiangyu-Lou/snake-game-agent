@@ -256,6 +256,50 @@ def test_a_short_run_trains_a_transformer_on_two_boards(tmp_path):
     assert model.config.kind == "transformer"
 
 
+def test_a_teacher_teaches_the_first_generations_a_transformer_with_other_inputs(tmp_path):
+    torch.manual_seed(0)
+    teacher = NetworkConfig(channels=8, blocks=1, hidden=16, cycle=False, arrival=True)
+    save(SnakeNet(teacher), tmp_path / "t.pt")
+    student = NetworkConfig(
+        channels=8,
+        blocks=1,
+        hidden=16,
+        cycle=False,
+        arrival=True,
+        kind="transformer",
+        width=16,
+        heads=2,
+        layers=1,
+        horizon=2,
+        structure=True,
+    )
+    config = TrainConfig(
+        boards=((6, 6, 3),),
+        agent="plans",
+        plans=PlanConfig(paths=2, explore=0.1, certify=None, rescue=500, exposure=0.5, tidy=1.0),
+        generations=2,
+        free_share=0.0,
+        steps=2,
+        batch=16,
+        replay=4000,
+        network=student,
+        workers=2,
+        eval_every=5,
+        teacher_generations=1,
+        teacher_share=0.5,
+        teacher_options=2,
+    )
+    train(config, tmp_path / "run", log=lambda line: None, teacher=tmp_path / "t.pt")
+    records = [json.loads(line) for line in (tmp_path / "run" / "log.jsonl").read_text().splitlines()]
+    assert [r["taught"] for r in records] == [True, False] and all(r["examples"] > 0 for r in records)
+    assert records[0]["examples"] > records[1]["examples"]  # the options the teacher judged
+    assert json.loads((tmp_path / "run" / "config.json").read_text())["teacher"].endswith("t.pt")
+    student = load(tmp_path / "run" / "model.pt")[0]
+    assert student.config.horizon == 2 and student.config.structure
+    with pytest.raises(ValueError, match="teacher"):
+        train(config, tmp_path / "y", log=lambda line: None)
+
+
 def test_workers_get_starts_of_similar_total_cost():
     costs = [9.0, 1.0, 5.0, 5.0, 4.0, 3.0, 3.0, 2.0]
     groups = balanced(costs, 3)

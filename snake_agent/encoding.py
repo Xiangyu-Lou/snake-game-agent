@@ -75,10 +75,16 @@ PLANES = (
     "arrival",  # the earliest move the head can enter each cell, through cells vacated in time, / N
     "arrival_cells",  # the same in cells, saturating at 16
     "unreached",  # free cells it cannot reach that way (they wait for the body to move away)
+    "same_colour",  # cells of the head's colour on the chessboard
+    "off_loop",  # cells off the survival certificate's loop
+    "partner",  # their distance to the nearest such cell of the other colour, saturating at 16, / 16
 )
+STRUCTURE_PLANES = 3
+"""The last planes, the loop's structure: networks without
+:attr:`~snake_agent.network.NetworkConfig.structure` do not read them."""
 ARRIVAL_PLANES = 3
-"""The last planes, the arrival times: networks without :attr:`~snake_agent.network.NetworkConfig.arrival`
-do not read them."""
+"""The arrival times, the planes before those: networks without
+:attr:`~snake_agent.network.NetworkConfig.arrival` do not read them."""
 GLOBALS = (
     "occupancy",
     "free",
@@ -91,7 +97,14 @@ GLOBALS = (
     "fruit_ahead",  # steps along the cycle to the fruit, / N (in cycle order only)
     "tail_ahead",
     "certified",  # the state itself has a survival certificate
+    "loop_slack",  # free cells on the certificate's loop, saturating at 16, / 16
+    "off_loop_cells",  # cells off it, / N
+    "single_holes",  # cells off it without a partner beside them, saturating at 16, / 16
+    "hole_cost",  # the distances that those are from their partners, added up, saturating at 64, / 64
 )
+STRUCTURE_GLOBALS = 4
+"""The last global features, the loop's structure: networks without
+:attr:`~snake_agent.network.NetworkConfig.structure` do not read them."""
 ACTION_FEATURES = ("fatal", "won", "certified", "lost", "unknown", "eats", "envelope", "jump")
 MOVE_CLASSES = (MoveClass.FATAL, MoveClass.WON, MoveClass.CERTIFIED, MoveClass.LOST, MoveClass.UNKNOWN)
 _KERNEL_CLASSES = (MoveClass.FATAL, MoveClass.WON, MoveClass.CERTIFIED, MoveClass.UNKNOWN)
@@ -221,6 +234,7 @@ def encode(
     classes: tuple[MoveClass, MoveClass, MoveClass] | None = None,
     cycle: bool = True,
     arrival: bool = False,
+    structure: bool = False,
 ) -> Encoded:
     """Encode a running ``state``; with ``afterstate`` its fruit is ignored (not yet placed).
 
@@ -230,7 +244,10 @@ def encode(
     inputs stay zero, as on a board that has no cycle: for an agent that must
     not lean on it (:mod:`snake_agent.plans`). With ``arrival`` the arrival
     planes hold :func:`~snake_agent.survival.arrival_times`; otherwise they stay
-    zero.
+    zero. With ``structure`` the last planes and global features describe the
+    survival certificate's loop (:func:`~snake_agent.fast.loop_structure`), and
+    the colours of the chessboard: what decides a free endgame
+    (``snake_agent/README.md``, free play to 100%).
     """
     width, height = state.width, state.height
     cells = width * height
@@ -311,6 +328,18 @@ def encode(
     globals_[_G["afterstate"]] = float(afterstate)
     globals_[_G["in_cycle_order"]] = float(in_order)
     globals_[_G["certified"]] = float(fast.certificate(release_of, neighbours, head, heading))
+    if structure:
+        colours = _colours(width, height)
+        planes[_P["same_colour"]] = colours == colours[head]
+        off, partner, slack, holes, cost, singles = fast.loop_structure(
+            release_of, flat, neighbours, width, head, heading
+        )
+        planes[_P["off_loop"]] = off
+        planes[_P["partner"]] = np.minimum(partner, SATURATION) / SATURATION
+        globals_[_G["loop_slack"]] = min(slack, SATURATION) / SATURATION
+        globals_[_G["off_loop_cells"]] = holes / cells
+        globals_[_G["single_holes"]] = min(singles, SATURATION) / SATURATION
+        globals_[_G["hole_cost"]] = min(cost, 64) / 64
 
     actions = np.zeros((3, len(ACTION_FEATURES)), dtype=np.float32)
     if not afterstate:
@@ -339,6 +368,15 @@ def encode(
 
 
 _WALLS = slice(_P["wall_up"], _P["wall_left"] + 1)
+
+
+@functools.cache
+def _colours(width: int, height: int) -> np.ndarray:
+    """Each flat cell's colour on the chessboard."""
+    y, x = np.mgrid[0:height, 0:width]
+    colours = ((x + y) & 1).ravel()
+    colours.flags.writeable = False
+    return colours
 
 
 @functools.cache

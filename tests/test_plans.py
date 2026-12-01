@@ -49,14 +49,15 @@ def follow(state, cells):
 
 
 @pytest.mark.parametrize("side", [6, 8])
-def test_every_plan_is_safe_eats_at_its_end_and_reaches_its_afterstate(side):
+@pytest.mark.parametrize("config", [PlanConfig(paths=6), PlanConfig(paths=6, hugs=2, gaps=6)])
+def test_every_plan_is_safe_eats_at_its_end_and_reaches_its_afterstate(side, config):
     rng = random.Random(side)
     checked = looped = 0
     for seed in range(4):
         game = SnakeGame(GameConfig(side, side), seed=seed)
         while not game.done and not TRAINING_RULES.timed_out(game.state()):
             state = game.state()
-            plans = candidates(state, TRAINING_RULES, PlanConfig(paths=6), rng)
+            plans = candidates(state, TRAINING_RULES, config, rng)
             assert len({p.after.snake for p in plans}) == len(plans)  # one plan per afterstate
             for plan in plans:
                 results, after = follow(state, plan.cells)
@@ -158,11 +159,17 @@ def hashed(queries):
     return Prediction(logits, win, moves)
 
 
-def test_batched_games_play_as_the_plan_agent_does_one_at_a_time():
+@pytest.mark.parametrize(
+    "config",
+    [
+        PlanConfig(paths=4, tolerance=0.05),
+        PlanConfig(paths=4, tolerance=0.05, hugs=2, gaps=4, persistence=3.0, certify=0.5, stall=True),
+    ],
+)
+def test_batched_games_play_as_the_plan_agent_does_one_at_a_time(config):
     pytest.importorskip("torch")  # the lockstep driver lives in assess, which imports PyTorch
     from snake_agent.assess import _Lockstep, _runs, play_lockstep
 
-    config = PlanConfig(paths=4, tolerance=0.05)
     expected = [
         run_game(SnakeGame(GameConfig(6, 6), seed=s), PlanAgent(hashed, TRAINING_RULES, config, i), seed=s)
         for i, s in enumerate(range(3))
@@ -228,6 +235,31 @@ def test_long_games_keep_a_uniform_sample_of_their_examples_and_states():
     for summary in capped:
         assert len(summary.samples) == min(3, summary.moves)
         assert [s.steps for s in summary.samples] == sorted(s.steps for s in summary.samples)
+
+
+def test_a_teacher_labels_plans_only_with_its_values_and_at_most_the_sample_per_game():
+    config = PlanConfig(paths=4, tolerance=0.0, certify=None)
+
+    def constant(queries):
+        n = len(queries)
+        return Prediction(np.zeros((n, 3)), np.full(n, 0.8), np.full(n, 0.5))
+
+    def teacher(queries):
+        assert queries and all(q.afterstate for q in queries)  # plans only, never the waiting moves
+        n = len(queries)
+        return Prediction(np.zeros((n, 3)), np.full(n, 0.3), np.full(n, 0.7))
+
+    starts = standard_starts(8, 8, range(4))
+    plain, own = play(constant, starts, TRAINING_RULES, config, seed=0, max_examples=7)
+    summaries, examples = play(
+        constant, starts, TRAINING_RULES, config, seed=0, max_examples=7, teacher=teacher, teacher_options=2
+    )
+    assert [s.moves for s in summaries] == [s.moves for s in plain]  # the teacher only labels
+    taught = np.isclose(examples.win, 0.3)  # no game's own target: those blend 0.8 with the outcome
+    assert taught.sum() == len(examples) - len(own) and 0 < taught.sum() <= 7 * len(starts)
+    assert (examples.globals[taught, GLOBALS.index("afterstate")] == 1.0).all()
+    assert examples.has_moves[taught].all() and np.allclose(examples.moves[taught], 0.7)
+    assert set(examples.label[taught]) == {Label.AFTERSTATE}
 
 
 @pytest.mark.parametrize("certify", [None, 0.3])

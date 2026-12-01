@@ -42,7 +42,16 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from .encoding import ACTION_FEATURES, ARRIVAL_PLANES, GLOBALS, PLANES, encode, stack
+from .encoding import (
+    ACTION_FEATURES,
+    ARRIVAL_PLANES,
+    GLOBALS,
+    PLANES,
+    STRUCTURE_GLOBALS,
+    STRUCTURE_PLANES,
+    encode,
+    stack,
+)
 from .search import Prediction, Query
 
 _VALID = PLANES.index("valid")
@@ -72,6 +81,9 @@ class NetworkConfig:
     horizon: int = 0
     """The plan agent's moves head: the moves until the board is full (0), or until this many more fruits
     are eaten (in units of :func:`~snake_agent.encoding.horizon_scale`)."""
+    structure: bool = False
+    """Whether the inputs include the survival certificate's loop and the colours of the chessboard (see
+    :func:`~snake_agent.encoding.encode`)."""
 
     def __post_init__(self) -> None:
         if self.kind not in ("cnn", "transformer"):
@@ -82,7 +94,14 @@ class NetworkConfig:
     @property
     def planes(self) -> int:
         """The input planes the network reads: the first ones of :data:`~snake_agent.encoding.PLANES`."""
-        return len(PLANES) if self.arrival else len(PLANES) - ARRIVAL_PLANES
+        if self.structure:
+            return len(PLANES)
+        return len(PLANES) - STRUCTURE_PLANES - (0 if self.arrival else ARRIVAL_PLANES)
+
+    @property
+    def globals(self) -> int:
+        """The global features the network reads: the first ones of :data:`~snake_agent.encoding.GLOBALS`."""
+        return len(GLOBALS) if self.structure else len(GLOBALS) - STRUCTURE_GLOBALS
 
 
 class _Block(nn.Module):
@@ -115,9 +134,9 @@ class SnakeNet(nn.Module):
         self.config = config = NetworkConfig() if config is None else config
         c, h = config.channels, config.hidden
         self.stem = nn.Conv2d(config.planes, c, 3, padding=1)
-        self.stem_globals = nn.Linear(len(GLOBALS), c)
+        self.stem_globals = nn.Linear(config.globals, c)
         self.blocks = nn.ModuleList(_Block(c) for _ in range(config.blocks))
-        self.summary = nn.Sequential(nn.Linear(3 * c + len(GLOBALS), h), nn.ReLU())
+        self.summary = nn.Sequential(nn.Linear(3 * c + config.globals, h), nn.ReLU())
         self.action_embedding = nn.Parameter(torch.zeros(3, 8))
         self.policy = nn.Sequential(
             nn.Linear(c + len(ACTION_FEATURES) + 8 + h, h), nn.ReLU(), nn.Linear(h, 1)
@@ -130,6 +149,7 @@ class SnakeNet(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Policy logits ``(n, 3)``, win logits ``(n,)`` and moves ``(n,)`` of a batch of encodings."""
         planes = planes[:, : self.config.planes]
+        globals_ = globals_[:, : self.config.globals]
         mask = planes[:, _VALID : _VALID + 1]
         cells = mask.sum((2, 3)).clamp(min=1.0)
         x = (self.stem(planes) + self.stem_globals(globals_)[:, :, None, None]) * mask
@@ -216,13 +236,13 @@ class SnakeTransformer(nn.Module):
         self.config = config
         c, h, d, p = config.channels, config.hidden, config.width, config.patch
         self.stem = nn.Conv2d(config.planes, c, 3, padding=1)
-        self.stem_globals = nn.Linear(len(GLOBALS), c)
+        self.stem_globals = nn.Linear(config.globals, c)
         self.blocks = nn.ModuleList(_Block(c) for _ in range(config.blocks))
         self.embed = nn.Linear(c * p * p, d)
-        self.embed_globals = nn.Linear(len(GLOBALS), d)
+        self.embed_globals = nn.Linear(config.globals, d)
         self.layers = nn.ModuleList(_Layer(d, config.heads) for _ in range(config.layers))
         self.norm = nn.LayerNorm(d)
-        self.summary = nn.Sequential(nn.Linear(3 * d + len(GLOBALS), h), nn.ReLU())
+        self.summary = nn.Sequential(nn.Linear(3 * d + config.globals, h), nn.ReLU())
         self.action_embedding = nn.Parameter(torch.zeros(3, 8))
         self.policy = nn.Sequential(
             nn.Linear(c + len(ACTION_FEATURES) + 8 + h, h), nn.ReLU(), nn.Linear(h, 1)
@@ -240,6 +260,7 @@ class SnakeTransformer(nn.Module):
         size = planes.shape[-1]
         side = -(-size // p)
         planes = F.pad(planes[:, : config.planes], (0, side * p - size, 0, side * p - size))
+        globals_ = globals_[:, : config.globals]
         mask = planes[:, _VALID : _VALID + 1]
         cells = mask.sum((2, 3)).clamp(min=1.0)
         x = (self.stem(planes) + self.stem_globals(globals_)[:, :, None, None]) * mask
@@ -345,6 +366,7 @@ class NetworkEvaluator:
                         classes=queries[r].classes,
                         cycle=config.cycle,
                         arrival=config.arrival,
+                        structure=config.structure,
                     )
                     for r in chunk
                 ]
@@ -368,15 +390,16 @@ def save(model: Network, path: str | io.BytesIO, **meta: Any) -> None:
 
 
 def widen(model: Network, weights: dict[str, torch.Tensor]) -> None:
-    """Load ``weights`` into ``model``, whose stem may read more input planes: the extra planes start with
-    zero weights, so the network computes what it did and training can learn to use them."""
+    """Load ``weights`` into ``model``, which may read more input planes and global features: the extra
+    inputs start with zero weights, so the network computes what it did and training can learn to use
+    them."""
     weights = dict(weights)
-    stem = weights["stem.weight"]
-    width = model.stem.weight.shape[1]
-    if stem.shape[1] < width:
-        wider = torch.zeros(stem.shape[0], width, *stem.shape[2:], dtype=stem.dtype, device=stem.device)
-        wider[:, : stem.shape[1]] = stem
-        weights["stem.weight"] = wider
+    own = model.state_dict()
+    for name, weight in weights.items():
+        if weight.shape != own[name].shape:
+            wider = torch.zeros_like(own[name], dtype=weight.dtype, device=weight.device)
+            wider[:, : weight.shape[1]] = weight
+            weights[name] = wider
     model.load_state_dict(weights)
 
 

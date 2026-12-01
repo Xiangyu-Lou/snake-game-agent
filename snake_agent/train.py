@@ -172,6 +172,14 @@ class TrainConfig:
     """The assessed search's adaptive budget (:attr:`~snake_agent.search.SearchConfig.confident`)."""
     eval_win_unit: float | None = None
     """The assessed search's free-mode win unit."""
+    teacher_generations: int = 0
+    """The first this many generations are taught by a teacher network (``train(teacher=...)``), the plan
+    agent only: it plays a ``teacher_share`` of their games, the network being trained the others, and it
+    gives its values of ``teacher_options`` plans of each decision, played or not, as targets (at most
+    ``max_examples`` per game). Its values are targets only as well as they are calibrated: a teacher whose
+    values sit far below its own win rate teaches the network to wait (``snake_agent/README.md``)."""
+    teacher_share: float = 1.0
+    teacher_options: int = 0
 
     def __post_init__(self) -> None:
         if not self.boards or any(games <= 0 for _, _, games in self.boards):
@@ -363,8 +371,10 @@ def _init_worker() -> None:
 
 def _self_play_task(args: tuple) -> tuple[list[GameSummary], list[Examples], float]:
     """A worker's games: the search's all at once on the canvas ``size``; the plan agent's board by board,
-    each board's examples on its own canvas."""
-    weights, specs, search, options, size, seed, device = args
+    each board's examples on its own canvas, encoded for the network ``weights``. ``teaching``, for a taught
+    generation, is the teacher's weights, the share of the games it plays and its options per decision
+    (:attr:`TrainConfig.teacher_generations`)."""
+    weights, specs, search, options, size, seed, device, teaching = args
     began = time.perf_counter()
     starts = [start for spec in specs if (start := make_start(*spec)) is not None]
     if not starts:
@@ -373,25 +383,41 @@ def _self_play_task(args: tuple) -> tuple[list[GameSummary], list[Examples], flo
     parts = []
     if isinstance(search, PlanConfig):
         inputs = evaluator.model.config
+        tutor, share, teacher_options = None, 0.0, 0
+        if teaching is not None:
+            tutor, share, teacher_options = NetworkEvaluator(from_bytes(teaching[0]), device), *teaching[1:]
         boards: dict[tuple[int, int], list] = {}
         for start in starts:
             boards.setdefault((start.state.width, start.state.height), []).append(start)
         summaries = []
         for k, (board, group) in enumerate(sorted(boards.items())):
-            board_summaries, examples = plan_agent.play(
-                evaluator,
-                group,
-                TRAINING_RULES,
-                search,
-                seed=(*seed, k),
-                size=max(board),
-                cycle=inputs.cycle,
-                arrival=inputs.arrival,
-                horizon=inputs.horizon,
-                **options,
+            cut = np.zeros(len(group), dtype=bool)  # at random: the starts come kind by kind
+            cut[: round(share * len(group))] = True
+            np.random.default_rng((*seed, k)).shuffle(cut)
+            playing_games = (
+                (tutor, [start for start, t in zip(group, cut, strict=True) if t]),
+                (evaluator, [start for start, t in zip(group, cut, strict=True) if not t]),
             )
-            summaries += board_summaries
-            parts += [examples] if examples is not None else []
+            for j, (playing, games) in enumerate(playing_games):
+                if not games:
+                    continue
+                board_summaries, examples = plan_agent.play(
+                    playing,
+                    games,
+                    TRAINING_RULES,
+                    search,
+                    seed=(*seed, k, j),
+                    size=max(board),
+                    cycle=inputs.cycle,
+                    arrival=inputs.arrival,
+                    structure=inputs.structure,
+                    horizon=inputs.horizon,
+                    teacher=tutor,
+                    teacher_options=teacher_options,
+                    **options,
+                )
+                summaries += board_summaries
+                parts += [examples] if examples is not None else []
     else:
         summaries, examples = play(evaluator, starts, TRAINING_RULES, search, seed=seed, size=size, **options)
         parts += [examples] if examples is not None else []
@@ -484,6 +510,7 @@ def train(
     device: str = "cpu",
     log: Callable[[str], None] = print,
     init: str | Path | None = None,
+    teacher: str | Path | None = None,
 ) -> Network:
     """Run ``config`` and write its log and checkpoints to ``out``; returns the trained network.
 
@@ -492,11 +519,13 @@ def train(
     run NVIDIA's Multi-Process Service, which lets their small batches share the GPU.) ``init`` starts
     from a checkpoint's weights (its network size must match ``config``, but not its inputs or its moves
     head's horizon); the replay buffer and the optimizer start empty, and a new run ``seed`` gives new
-    games.
+    games. ``teacher``, a checkpoint, teaches the first ``config.teacher_generations`` generations (the plan
+    agent only), the examples encoded for the network being trained.
     """
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     settings = asdict(config) | ({"init": str(init)} if init is not None else {})
+    settings |= {"teacher": str(teacher)} if teacher is not None else {}
     (out / "config.json").write_text(json.dumps(settings, indent=2) + "\n")
     rng = np.random.default_rng(config.seed)
     torch.manual_seed(config.seed)
@@ -504,7 +533,12 @@ def train(
     if init is not None:
         start, _ = load(init, device)
         network = config.network
-        inputs = {"cycle": network.cycle, "arrival": network.arrival, "horizon": network.horizon}
+        inputs = {
+            "cycle": network.cycle,
+            "arrival": network.arrival,
+            "horizon": network.horizon,
+            "structure": network.structure,
+        }
         if dataclasses.replace(start.config, **inputs) != network or (
             start.config.arrival and not network.arrival
         ):
@@ -512,6 +546,11 @@ def train(
         widen(
             model, start.state_dict()
         )  # its inputs may differ (the cycle, new arrival planes), or its horizon
+    teaching = None
+    if config.teacher_generations:
+        if teacher is None or config.agent != "plans":
+            raise ValueError("teacher generations need a teacher checkpoint and the plan agent")
+        teaching = (to_bytes(load(teacher, "cpu")[0]), config.teacher_share, config.teacher_options)
     optimizer = torch.optim.AdamW(model.parameters(), lr=config.lr, weight_decay=config.weight_decay)
     replay = Replays(config.replay, config.replay_cells) if config.agent == "plans" else Replay(config.replay)
     pools: dict[tuple[int, int], deque[GameState]] = {}
@@ -558,6 +597,7 @@ def train(
     with ProcessPoolExecutor(config.workers, mp_context=context, initializer=_init_worker) as pool:
         for generation in range(config.generations):
             started = time.perf_counter()
+            taught = generation < config.teacher_generations
             weights = to_bytes(model)
             specs = _starts(config, generation, pools)
             tasks = [
@@ -569,6 +609,7 @@ def train(
                     config.canvas,
                     (config.seed, generation, k),
                     inference,
+                    teaching if taught else None,
                 )
                 for k, group in enumerate(balanced(_costs(specs, summaries), config.workers))
             ]
@@ -597,6 +638,7 @@ def train(
             leaves = sum(s.leaves for s in summaries)
             record: dict[str, Any] = {
                 "generation": generation,
+                "taught": taught,
                 "games": _game_stats(summaries),
                 "games_played": games_played,
                 "examples": sum(len(part) for part in parts),

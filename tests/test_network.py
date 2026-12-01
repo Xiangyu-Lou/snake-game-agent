@@ -7,7 +7,7 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from snake_agent.contract import TRAINING_RULES  # noqa: E402
-from snake_agent.encoding import ARRIVAL_PLANES, encode, stack  # noqa: E402
+from snake_agent.encoding import ARRIVAL_PLANES, PLANES, encode, stack  # noqa: E402
 from snake_agent.network import (  # noqa: E402
     NetworkConfig,
     NetworkEvaluator,
@@ -126,7 +126,8 @@ def test_networks_without_the_arrival_planes_do_not_read_them():
     encoded = [encode(s, TRAINING_RULES) for s in states(6, 6, 6)]
     planes, actions, globals_, head = stack(encoded)
     noisy = planes.copy()
-    noisy[:, -ARRIVAL_PLANES:] = np.random.default_rng(0).random(noisy[:, -ARRIVAL_PLANES:].shape)
+    first = PLANES.index("arrival")
+    noisy[:, first:] = np.random.default_rng(0).random(noisy[:, first:].shape)
     with torch.no_grad():
         clean = model(*tensors((planes, actions, globals_, head)))
         other = model(*tensors((noisy, actions, globals_, head)))
@@ -141,10 +142,54 @@ def test_widening_a_network_for_the_arrival_planes_keeps_its_outputs():
     assert wide.stem.weight.shape[1] == model.stem.weight.shape[1] + ARRIVAL_PLANES
     encoded = [encode(s, TRAINING_RULES, arrival=True) for s in states(6, 6, 6, seed=3)]
     batch = tensors(stack(encoded))
-    assert batch[0][:, -ARRIVAL_PLANES:].any()
+    first = PLANES.index("arrival")
+    assert batch[0][:, first : first + ARRIVAL_PLANES].any()
     with torch.no_grad():
         for a, b in zip(model(*batch), wide(*batch), strict=True):
             assert torch.allclose(a, b, atol=1e-6)
+
+
+def test_the_structure_inputs_add_their_planes_and_global_features_and_change_nothing_else():
+    from snake_agent.encoding import GLOBALS, STRUCTURE_GLOBALS, STRUCTURE_PLANES
+
+    off_seen = 0
+    for state in states(8, 8, 60, seed=5):
+        plain = encode(state, TRAINING_RULES, cycle=False, arrival=True)
+        rich = encode(state, TRAINING_RULES, cycle=False, arrival=True, structure=True)
+        assert np.array_equal(plain.planes[:-STRUCTURE_PLANES], rich.planes[:-STRUCTURE_PLANES])
+        assert np.array_equal(plain.globals[:-STRUCTURE_GLOBALS], rich.globals[:-STRUCTURE_GLOBALS])
+        assert not plain.planes[-STRUCTURE_PLANES:].any() and not plain.globals[-STRUCTURE_GLOBALS:].any()
+        same = rich.planes[PLANES.index("same_colour")].reshape(-1)
+        assert same[rich.head] == 1 and same.sum() == 32  # half the cells of an 8x8 board
+        off = rich.planes[PLANES.index("off_loop")]
+        partner = rich.planes[PLANES.index("partner")]
+        assert not partner[off == 0].any()
+        holes = rich.globals[GLOBALS.index("off_loop_cells")] * 64
+        assert int(round(holes)) == int(off.sum())
+        off_seen += off.any()
+    assert off_seen > 10
+
+
+def test_networks_without_the_structure_inputs_do_not_read_them_and_widen_to_them():
+    from snake_agent.encoding import STRUCTURE_GLOBALS, STRUCTURE_PLANES
+
+    config = dataclasses.replace(TRANSFORMER, layers=1)
+    model = transformer(config=config)
+    encoded = [encode(s, TRAINING_RULES, cycle=False, arrival=True, structure=True) for s in states(8, 8, 8)]
+    planes, actions, globals_, head = stack(encoded)
+    assert planes[:, -STRUCTURE_PLANES:].any() and globals_[:, -STRUCTURE_GLOBALS:].any()
+    blank_planes, blank_globals = planes.copy(), globals_.copy()
+    blank_planes[:, -STRUCTURE_PLANES:] = 0.0
+    blank_globals[:, -STRUCTURE_GLOBALS:] = 0.0
+    wide = build(dataclasses.replace(config, structure=True)).eval()
+    widen(wide, model.state_dict())
+    assert wide.stem.weight.shape[1] == model.stem.weight.shape[1] + STRUCTURE_PLANES
+    with torch.no_grad():
+        full = model(*tensors((planes, actions, globals_, head)))
+        blank = model(*tensors((blank_planes, actions, blank_globals, head)))
+        widened = wide(*tensors((planes, actions, globals_, head)))
+    for a, b, c in zip(full, blank, widened, strict=True):
+        assert torch.equal(a, b) and torch.allclose(a, c, atol=1e-5)
 
 
 TRANSFORMER = NetworkConfig(

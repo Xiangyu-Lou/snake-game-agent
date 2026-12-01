@@ -1,36 +1,43 @@
 # Snake agent
 
 The agent's side of the project, built milestone by milestone after the
-[Architecture B plan](../analysis/architecture-b-review.md#3-revised-plan-for-b).
-Milestone **M0, contracts and instruments**, holds the rules every agent plays
-by, the exact tools that training and search use, the evaluation harness, and
-an exact solution of 4×4. Milestone **M1, self-play on 4×4 and 6×6**, adds the
-network inputs, the search, the network, self-play and training
-([below](#m1-self-play-on-44-and-66)). Milestone **M2, 8×8 and 10×10 with
-recovery**, adds board mixtures, recovery and mid-game starts, batched
-assessment and a moves unit that scales with the board
-([below](#m2-88-and-1010-recovery)). **Habits** then make the 10×10 agent
-faster than the shortcut cycle on T1: jump biases per band of fill, compared on
-paired games and distilled into the network
-([below](#habits-faster-than-the-shortcut-cycle-on-1010)). Milestone **M3,
-20×20**, adds adaptive search budgets, a win unit for free play and bounded GPU
-memory, and meets its gate: on the test seeds the agent wins every T1 game,
-faster than the shortcut cycle, and beats the reference policies on T2
-([below](#m3-2020)). After M3, the **plan agent** clears the board far
-faster: it plays free while the snake is short, then finishes on a
-Hamiltonian-cycle certificate that it rebuilds at every fruit. On the test
-seeds of 20×20 it wins 298 of 299 games in 11,047 moves on average, 46% fewer
-than M3's agent ([below](#free-play-and-a-certified-finish-the-plan-agent)).
-Then the plan agent gets a **Transformer**, plays **100×100**, and plays free
-until 40% of the board is filled instead of 30%: its searches are compiled, and
-the Transformer, trained on boards up to 20×20, clears 100×100 in 45% of the
-shortcut cycle's moves; on the test seeds of 20×20 it wins all 299 games in
-10,978 moves ([below](#a-transformer-100100-and-a-later-switch)). It can now
-play **free to 80%** of the board: the transition waits for its certificate,
-free play leaves fewer holes, and the Transformer is retrained for late free
-play. Free play to 80% wins nearly every game but costs more moves than the
-switch at 40%: 40% more on 20×20 and 53% more on 100×100, still 30% fewer
-than the shortcut cycle ([below](#free-play-to-80)).
+[Architecture B plan](../analysis/architecture-b-review.md#3-revised-plan-for-b):
+
+- **M0, contracts and instruments**: the rules every agent plays by, the exact
+  tools that training and search use, the evaluation harness, and an exact
+  solution of 4×4.
+- **M1, self-play on 4×4 and 6×6**: the network inputs, the search, the network,
+  self-play and training ([below](#m1-self-play-on-44-and-66)).
+- **M2, 8×8 and 10×10 with recovery**: board mixtures, recovery and mid-game
+  starts, batched assessment and a moves unit that scales with the board
+  ([below](#m2-88-and-1010-recovery)).
+- **Habits** make the 10×10 agent faster than the shortcut cycle on T1: jump
+  biases per band of fill, compared on paired games and distilled into the
+  network ([below](#habits-faster-than-the-shortcut-cycle-on-1010)).
+- **M3, 20×20**: adaptive search budgets, a win unit for free play and bounded
+  GPU memory. On the test seeds the agent wins every T1 game, faster than the
+  shortcut cycle, and beats the reference policies on T2 ([below](#m3-2020)).
+- **The plan agent** clears the board far faster: it plays free while the snake
+  is short, then finishes on a Hamiltonian-cycle certificate that it rebuilds
+  at every fruit. On the test seeds of 20×20 it wins 298 of 299 games in 11,047
+  moves on average, 46% fewer than M3's agent
+  ([below](#free-play-and-a-certified-finish-the-plan-agent)).
+- **A Transformer, 100×100 and a later switch**: compiled searches, and a
+  Transformer trained on boards up to 20×20 that clears 100×100 in 45% of the
+  shortcut cycle's moves; on the test seeds of 20×20 it wins all 299 games in
+  10,978 moves ([below](#a-transformer-100100-and-a-later-switch)).
+- **Free play to 80%**: the transition waits for its certificate, free play
+  leaves fewer holes, and the Transformer is retrained for late free play. It
+  wins nearly every game but costs 40% more moves on 20×20 and 53% more on
+  100×100 than the switch at 40%, still 30% fewer than the shortcut cycle
+  ([below](#free-play-to-80)).
+- **Free play to 100%**, with no certified finish, first lost its endgames:
+  free play leaves single holes in the body, which a late game cannot fill.
+  Walks along the snake's loop that close the holes, a search for a way out, a
+  guard against the next fruit's traps, and self-play with them on bring the
+  Transformer to 1,991 of 2,000 test games of 20×20 with safety strictly first;
+  a CNN trained the same way wins as many or slightly more, but takes 57% more
+  moves ([below](#free-play-to-100)).
 
 M0's gate is met: the tests pass, and the harness reproduces the reference
 numbers of the [Architecture B probe](../analysis/architecture_b_probe.py):
@@ -49,6 +56,7 @@ analytic network cost model ([below](#reproducing-the-probe)).
 - [Free play and a certified finish: the plan agent](#free-play-and-a-certified-finish-the-plan-agent)
 - [A Transformer, 100×100 and a later switch](#a-transformer-100100-and-a-later-switch)
 - [Free play to 80%](#free-play-to-80)
+- [Free play to 100%](#free-play-to-100)
 - [Reproducing the probe](#reproducing-the-probe)
 - [Package layout](#package-layout)
 
@@ -2072,6 +2080,292 @@ python -m snake_agent assess runs/t-h8/model-020.pt --agents plans --board 20x20
     --sources 100 --hugs 0 --gaps 0 --persistence 0 --no-stall     # the agent before these options, at 40%
 ```
 
+## Free play to 100%
+
+The owner's next targets: play free to the end of the game, with no certified
+finish (`--certify none`), with the Transformer; then the highest win rate on
+20×20 that free play can reach, measured correctly, with the Transformer's
+above the CNN's. 100×100 is left out: too large for free play.
+
+**Status:**
+
+- **Single holes lose pure free play's endgames**
+  ([below](#what-stops-pure-free-play)): free cells beside the body that can
+  join the snake's loop only in pairs.
+- **Three exact searches carry the endgame**: when no plan keeps a survival
+  certificate, a search for a path that does (`PlanConfig.rescue`); a guard
+  against plans after which the next fruit could trap the snake
+  (`PlanConfig.exposure`); and walks along the snake's loop that take in the
+  cells beside it two at a time and move single holes toward partners
+  (`PlanConfig.tidy`, [below](#tidy-walks)). With them the plan agent's CNN,
+  not retrained, wins 936 of 1,000 validation games of 20×20 (61 of 100
+  without them).
+- **Self-play with the searches on** ([below](#training-for-the-endgame)),
+  with inputs that show the loop's holes (`--structure`), lifts the
+  Transformer from 76% to 96.6%; the CNN trained the same way, as a control,
+  reaches 97.5%. A teacher's raw values as targets made the Transformer wait
+  until the fruit timeout, and are not used.
+- **Safety strictly first** ([below](#safety-strictly-first)): with the guard
+  all game long (`--exposure 1`) and no risk accepted for speed
+  (`--tolerance 0`), on the test seeds the Transformer wins 1,991 of 2,000 games
+  and the CNN control 1,998 (p = 0.065 on the games only one of them won). The
+  original CNN cannot play that way, since its values rate waiting above every
+  plan: it waits out the fruits and wins none of 1,000. At the default tolerance
+  (0.02) it wins 936 of 1,000 test games and the Transformer 970 (p < 0.001).
+  So the Transformer beats the CNN it was measured against, but not the CNN
+  trained like it, which if anything is slightly safer. Where the Transformer
+  is ahead of both is the second goal: its games take 18,505 moves, 36% fewer
+  than the CNN control's (29,034) and 11% fewer than the shortcut cycle's.
+
+<p align="center"><a href="docs/transformer-free-play-20x20.mp4"><img src="docs/transformer-free-play-20x20.png" alt="The Transformer in pure free play on 20×20 at 85% full" width="420"></a></p>
+
+**Demo.** [The video](docs/transformer-free-play-20x20.mp4) (118 seconds, one
+frame every three moves) shows the Transformer of `runs/w20c` (generation 50)
+in pure free play, with the rescue search, the tidy walks, the exposure guard
+all game and no tolerance, on the first validation game of 20×20: won in 20,343
+moves. It was played on the server's GPU, as assessed; on an Apple GPU, whose
+float32 values differ in their last bits from bfloat16, the same game took
+30,441 moves, since with no tolerance such differences decide close calls
+between waiting and eating. In the still, at 85% full, the free cells lie in a
+few corridors beside the body.
+
+### What stops pure free play
+
+In 24 traced games of the CNN with the rescue search, 7 were lost: 5 with 2 to
+4 cells left, all of them in holes beside the body, and 2 when the next fruit
+appeared on the snake's only way out (with 18 and 20 cells left). The first
+kind follows from the shape of a late game. With few cells free the snake
+mostly circles its own body: it follows the loop of its survival certificate,
+whose free cells (its *slack*) lie just ahead of the head, and the other free
+cells are holes beside the loop. A fruit on the loop costs a few moves. A fruit
+in a one-cell hole can be eaten only by a detour that leaves the loop for the
+hole and comes back to a cell that is free by then: with the loop's cells
+`c_i`, `c_i+1`, `c_i+2` and the hole forming a 2×2 square, the snake goes from
+`c_i` through the hole to `c_i+2`, which needs one cell of slack, and leaves
+`c_i+1` as the new hole. Every fruit, on the loop or in a hole, costs one cell
+of slack, and a single hole cannot rejoin the loop by itself: holes rejoin it
+two cells at a time. So once the slack is gone with two or more single holes
+left, the game is lost: the snake circles until the fruit timeout. Free play
+lays its body down in compact sweeps, and the cells they leave out stay behind
+as single holes; a body on a Hamiltonian cycle has none, which is what the
+certified finish keeps.
+
+The same holes make late free play slow. A fruit in a hole waits for the body
+around it to move away, and the shortest path to the fruit grows from 26 moves
+at 40–50% fill to 86 at 90–100% (the CNN with both searches).
+
+### A way out, and the next fruit's trap
+
+- **The rescue search** (`PlanConfig.rescue`, `--rescue`; `fast.safe_path`).
+  When no plan keeps a survival certificate, the agent used to wait along its
+  certificate's loop, which repeats itself, until the fruit timeout forced an
+  uncertified plan, which then died. In 12 games played without it, a
+  depth-first search over paths through cells vacated in time, nearer the fruit
+  first, found a path to the fruit after which the snake keeps a certificate at
+  66 of the 75 decisions with 60 cells or fewer free where no plan did: paths of
+  tens to hundreds of moves that reach the fruit once the body beside it has
+  moved away on two sides. The agent now adds the path found to its plans (8
+  restarts of 200,000 steps), and with the timeout near it prefers a certified
+  plan to the others.
+- **The exposure guard** (`PlanConfig.exposure`, `--exposure`;
+  `fast.exposed`, `fast.certificate_step`). A survival certificate treats the
+  next fruit's cell as free, so a plan can leave the snake a single way out on
+  which the next fruit then appears. From the share of the board free given
+  (0.2 here), among the plans with a certificate the guard keeps those with the
+  fewest *exposed* free cells, cells where the next fruit could neither be
+  eaten by a shortest path that keeps a certificate nor be avoided by a
+  certificate's loop, and it keeps a waiting move only if its loop avoids the
+  fruit. It searches the board once per free cell and plan, so on a large
+  board it needs a smaller share.
+
+The CNN (`runs/plans/p6/model-030.pt`), pure free play, the same 100 games:
+
+| Pure free play, 20×20 | Won | Mean moves of the games won |
+| --- | ---: | ---: |
+| Without hugs, gaps or the cost of closed holes | 58 | 23,517.6 |
+| With them (the defaults) | 61 | 22,407.1 |
+| The rescue search | 67 | 23,294.4 |
+| **The rescue search and the exposure guard** | **71** | **23,218.2** |
+| The tidy walks too ([below](#tidy-walks)), 1,000 games | 936 of 1,000 | 17,754.9 |
+
+The rescue search also ends the long waits: the agent waits for 5.3% of its
+moves at 90–100% fill instead of 15.1%, and no game ends by the timeout. Tried
+and dropped, each within the noise of 100 games: the next trip counted by
+whether each cell could be eaten safely (63 won), a cost for holes that stay
+closed weighted 10 (74 without the searches, 64 with them), a cost per cell
+without a free neighbour (69 to 71), and judging plans by playouts to the end
+of the game with a greedy safe policy, which lost all 64 playouts from each of
+three late positions and so could not rank the plans.
+
+### Tidy walks
+
+The holes that lose the endgame can be closed while the snake circles: a
+single hole joins the snake's loop when a cell of the other colour of the
+chessboard comes free beside it, so the loop should take in cells two at a
+time and move single holes toward each other. A tidy walk does both
+(`PlanConfig.tidy`, `--tidy`; `fast.tidy_walk`):
+
+- **The loop.** The walk follows the snake's loop (`fast.long_loop`): the
+  survival certificate's, but entering the body at the segment nearest the
+  tail that a shortest path through free cells reaches in time. The
+  certificate's own loop enters the first segment it can, and a free corridor
+  beside the body, far from the tail, then looks like a row of holes.
+- **Taking in cells.** A step `u -> v` of the loop becomes `u -> u' -> v' -> v`
+  when `u'` and `v'` beside it are free in time: the loop takes in two cells,
+  one of each colour. The walk eats a fruit on the loop when it gets there, a
+  fruit off it as one of the two cells it takes in, or at a corner if the loop
+  holds a free cell to spare.
+- **Moving a hole.** Cells that no such step can take in stay off the loop. A
+  corner `a -> b -> c` becomes `a -> h -> c` when `h`, the fourth cell of their
+  2×2 block, is such a cell and `b` lies nearer than `h` to another of them of
+  the other colour: the hole moves from `h` to `b`, toward a partner.
+
+Neither change ever makes the head collide (a detour only delays what comes
+after it, and a corner keeps the loop's length), and a walk becomes a plan only
+if it reaches the fruit within twice the board's cells. From the share of the
+board free given (1 here, the whole game), each decision adds up to 12 walks,
+with and without taking in cells, flipping corners never, toward partners, or
+also on ties, and eating at the first corner or passing it up
+(`PlanConfig.tidy_tries`, `tidy_skips`). The network judges them like any
+other plan.
+
+### Inputs that show the loop
+
+What decides a free endgame is how many single holes the body leaves and how
+far each is from a partner, and both are exact functions of the state. With
+`NetworkConfig.structure` (`--structure`) the network reads them
+(`fast.loop_structure`): the snake's loop with every pair of cells it can take
+in, and then three more planes, the cells of the head's colour, the cells off
+the loop, and for each of those its distance to the nearest cell off the loop
+of the other colour (1 if one is beside it), and four more global features,
+the loop's free cells (its slack), the cells off it, the single holes and how
+far they are from their partners in all. A network without them ignores them,
+and `widen` gives an older network their weights at zero, so it starts out
+computing what it did.
+
+### Training for the endgame
+
+The Transformer's win head had never seen a free endgame: playing without its
+values (every plan acceptable, its moves head ignored) won 7 of 100 games, and
+with them 8. Its own self-play could not teach it while it lost nearly every
+20×20 game it played, so a teacher played first (`--teacher`,
+`--teacher-generations`; `train(teacher=...)`): for the first generations a
+stronger network plays the self-play games, and the network being trained
+learns from them, their examples encoded for its own inputs and horizon. In
+`runs/f100c` the CNN with the rescue search and the exposure guard played 15
+generations, then the Transformer 25; it won 18 to 27 of 100 games, and with
+the tidy walks its last checkpoint wins 227 of 300.
+
+**Teacher labels, and why they failed.** A teacher can also give its values of
+the plans the student's games did not play (`--teacher-share`, the share of the
+games it plays; `--teacher-options`, the plans it judges per decision, at most
+`--max-examples` per game). With the CNN as the teacher, the Transformer began
+to wait at every fruit, and up to half of its games ended by the fruit timeout
+(14 to 18 of the 35 standard games of a generation). The CNN's values are
+calibrated far below its win rate: about 0.46 in the middle of the game, where
+it wins 71% of its games without the tidy walks and 93% with them. Labels on
+afterstates pulled the student's afterstate values down to that level, while
+its own targets, `(1 - beta) z + beta w` from games that it mostly won, kept
+the values of the states it waits in high, so waiting looked safer than any
+plan. Labels now go to plans only and are capped per game, but a teacher's
+values are good targets only if they are calibrated to the same game, and the
+runs below use none.
+
+**Self-play with the searches on.** With the tidy walks, the rescue search and
+the exposure guard, the Transformer wins most of its games, and its own
+self-play has something to learn from. `runs/w20c`: from `f100c` with the
+structure inputs, 50 generations of 64 games of 20×20 only (40% of them from
+the middle of earlier games), at most 300 examples per game, a replay of 60,000
+examples, and a learning rate of 5e-4 that falls on a cosine to a tenth. Its
+games time out no more, its won games get faster (from 22,000 moves to 16,000
+in self-play), and the gain comes late, while the learning rate falls: on
+1,000 validation games generation 20 wins 939, as many as the CNN it started
+against (936), and generation 50 wins 966. Fifty more generations (`runs/w20d`)
+win 963. As a control, the CNN gets the same 50 generations (`runs/c20a`, from
+`runs/plans/p6/model-030.pt` with the structure inputs): it wins 975.
+
+### Safety strictly first
+
+Two options trade a little safety for speed, and the win rate is the first
+goal:
+
+- **The exposure guard all game long** (`--exposure 1`). Late in the game the
+  snake's loop is long and the guard is cheap insurance; on 20×20 it pays off
+  from the first fruit. Some of the Transformer's losses came in the middle of
+  the game, with 149 to 285 cells free: in each, the snake ate into a narrow
+  corridor whose only way on ran through the cell where the next fruit then
+  appeared, and eating it broke the certificate's timing. With the guard from
+  the start those losses are gone, at no cost in moves (66 ± 118 fewer on the
+  games both won).
+- **No risk for speed** (`--tolerance 0`). By default the agent takes the
+  fastest of the plans whose risk is within 0.02 of the safest, and on 20×20
+  that costs about 2 points of win rate. With no tolerance the moves only
+  break exact ties.
+
+The same 1,000 validation games, the rescue search and the tidy walks on:
+
+| Exposure guard, tolerance | Transformer (`w20c`, 50) | Its moves | CNN control (`c20a`, 50) | Its moves |
+| --- | ---: | ---: | ---: | ---: |
+| from 80% fill, 0.02 | 966 | 14,591.8 | 975 | 15,698.2 |
+| all game, 0.02 | 973 | 14,521.2 | 983 | 15,701.5 |
+| **all game, 0** | **996** | **18,541.7** | **998** | **29,009.9** |
+
+Safety first costs moves, and the CNN far more than the Transformer: with no
+tolerance its choice follows its win head alone, which ranks close plans by
+noise and often prefers slow ones (66 moves per fruit at up to 40% fill,
+against 29 for the Transformer). Its games then take 40% more moves than the
+shortcut cycle (20,753.4 on the same games), the Transformer's 11% fewer.
+
+No tolerance asks one more thing of a network: that it value the states it
+waits in on the same scale as the afterstates of its plans. Self-play with the
+searches on calibrates both networks so; the CNN not retrained is not, and
+rates waiting above every plan. With no tolerance it waits out the fruits from
+the start, and all of its 1,000 test games end with more than 300 cells free,
+693 of them by the fruit timeout.
+
+### Where free play to 100% stands
+
+The test seeds of 20×20, every network with the rescue search, the tidy walks
+and the exposure guard all game, with no tolerance (the first three rows) or
+the default 0.02 (the next two):
+
+| 20×20, test seeds | Games | Won | Mean moves of the games won |
+| --- | ---: | ---: | ---: |
+| The Transformer (`runs/w20c`, generation 50) | 2,000 | 1,991 | 18,504.9 |
+| The CNN trained the same way (`runs/c20a`, generation 50) | 2,000 | 1,998 | 29,034.0 |
+| The CNN not retrained (`runs/plans/p6`, generation 30) | 1,000 | 0 (693 timeouts) | — |
+| The Transformer, tolerance 0.02 | 1,000 | 970 | 14,593.3 |
+| The CNN not retrained, tolerance 0.02 | 1,000 | 936 | 17,683.6 |
+| Shortcut cycle | 2,000 | 2,000 | 20,780.0 |
+
+On the 2,000 games both played, 2 were won by the Transformer only and 9 by the
+CNN control only (exact McNemar test, p = 0.065), and on the games both won the
+Transformer took 10,533 ± 92 fewer moves. At the default tolerance, on the
+first 1,000 of these games, 62 were won by the Transformer only and 28 by the
+CNN not retrained only (p = 0.0004), and the Transformer took 3,094 ± 136 fewer
+moves on the games both won. With safety strictly first the Transformer does
+not beat the CNN trained like it: if anything the CNN is safer, by 0.35 points
+on these games. The Transformer keeps the second goal: it clears the board in
+far fewer moves.
+
+Free play to the end is now nearly as safe as the certified finish, but not
+as fast: free play to 80% took 15,210 moves on validation (96 of 100 won) and
+the switch at 40% 10,872 (all 100). The default switch stays at 40%, and the
+options stay off by default (`PlanConfig.tidy`, `rescue`, `exposure` 0, and a
+tolerance of 0.02), since they serve the endgame of pure free play only.
+
+```bash
+python -m snake_agent train --agent plans --network transformer --blocks 2 --width 128 --layers 6 \
+    --heads 4 --patch 2 --horizon 8 --structure --init runs/f100c/model-040.pt --board 20x20:64 \
+    --free-share 0 --midgame-share 0.4 --recovery-share 0.05 --midgame-samples 6 --max-examples 300 \
+    --certify none --tidy 1 --rescue 200000 --exposure 0.2 --steps 400 --replay 60000 --lr 0.0005 \
+    --lr-floor 0.1 --generations 50 --workers 5 --seed 7 --eval-sources 0 \
+    --out runs/w20c --device cuda        # the Transformer's self-play; the CNN control: --network cnn
+                                         # --channels 64 --blocks 6 --hidden 128, from p6, no --horizon
+python -m snake_agent assess runs/w20c/model-050.pt --agents plans --board 20x20 --games 2000 --sources 0 \
+    --certify none --tidy 1 --rescue 200000 --exposure 1 --tolerance 0 --split test   # free play to 100%
+```
+
 ## Reproducing the probe
 
 `python -m snake_agent reproduce` (about 20 seconds) replays the probe's
@@ -2110,14 +2404,14 @@ survivable.
 | [`exact.py`](exact.py) | `solve`, `solve_envelope`, `ExactSolution`, `evaluate_policy` |
 | [`seeds.py`](seeds.py), [`stats.py`](stats.py) | held-out seed ranges; binomial and mean intervals |
 | [`reproduce.py`](reproduce.py) | the probe's reference numbers |
-| [`encoding.py`](encoding.py) | M1: the network inputs, `mirror`, `moves_scale`, `canonical_envelope`; free play: inputs without the cycle, arrival planes |
+| [`encoding.py`](encoding.py) | M1: the network inputs, `mirror`, `moves_scale`, `canonical_envelope`; free play: inputs without the cycle, arrival planes; free play to 100%: the loop's structure (`structure`) |
 | [`search.py`](search.py) | M1: Gumbel root search, `SearchAgent`, `PolicyAgent`, `policy_move`; M2: the relative unit; M3: the win unit and adaptive budgets |
-| [`network.py`](network.py) | M1: `SnakeNet`, `NetworkEvaluator` (M3: bounded batches, `release`; later: one board size at a time, `max_cells`), checkpoints; free play: `NetworkConfig.cycle`, `arrival`, `widen`; the Transformer: `SnakeTransformer`, `NetworkConfig.kind`, `build` (PyTorch) |
+| [`network.py`](network.py) | M1: `SnakeNet`, `NetworkEvaluator` (M3: bounded batches, `release`; later: one board size at a time, `max_cells`), checkpoints; free play: `NetworkConfig.cycle`, `arrival`, `structure`, `widen`; the Transformer: `SnakeTransformer`, `NetworkConfig.kind`, `build` (PyTorch) |
 | [`selfplay.py`](selfplay.py) | M1 to M3: batched self-play, the kinds of start, training examples, playout caps |
-| [`train.py`](train.py) | M1 to M3: the training loop over board mixtures, worker balancing; `distill`, `improve_habits`; free play: `TrainConfig.agent`, `Replays` (a canvas per board) (PyTorch) |
+| [`train.py`](train.py) | M1 to M3: the training loop over board mixtures, worker balancing; `distill`, `improve_habits`; free play: `TrainConfig.agent`, `Replays` (a canvas per board), a teacher for the first generations (`teacher_generations`, `teacher_share`, `teacher_options`) (PyTorch) |
 | [`assess.py`](assess.py) | M1 and M2: batched assessment against the gates, the shortcut cycle on the same seeds; free play: `assess_free` (PyTorch) |
 | [`habits.py`](habits.py) | `Habit`, `HabitEvaluator`, paired windows (`compare`), `improve`, distillation examples |
-| [`plans.py`](plans.py) | Free play: the plan agent's `candidates`, `waits`, `choose`, `decide`, `PlanAgent`, self-play (`play`, sampled with `max_examples`); the certified finish (`PlanConfig.certify`, `seeks_certificate`); free play to 80%: paths beside the body and into gaps, the cost of holes that stay closed, the transition's waiting path (`PlanConfig.hugs`, `gaps`, `persistence`, `stall`; `waited`, `Plan.eats`) |
+| [`plans.py`](plans.py) | Free play: the plan agent's `candidates`, `waits`, `choose`, `decide`, `PlanAgent`, self-play (`play`, sampled with `max_examples`); the certified finish (`PlanConfig.certify`, `seeks_certificate`); free play to 80%: paths beside the body and into gaps, the cost of holes that stay closed, the transition's waiting path (`PlanConfig.hugs`, `gaps`, `persistence`, `stall`; `waited`, `Plan.eats`); free play to 100%: the rescue search, the exposure guard and the tidy walks (`PlanConfig.rescue`, `exposure`, `tidy`), a teacher's values of the plans in self-play |
 | [`certify.py`](certify.py) | The plan agent's certified finish: Hamiltonian cycles around spanning trees of 2×2 blocks (`layout`, `spanning`, `walk`), the exact check (`certify`, `certified`), certified paths and shortcuts (`certified_paths`, `shortcuts`, `greedy_walk`), the transition (`transition_paths`, with the searched paths that keep the run's gates; `recent_run`, `extends`, and the waiting path `stall`); the layout's arrays for the kernels (`tables`) |
-| [`fast.py`](fast.py) | Compiled kernels (Numba, optional): the searches over cells (`arrival`, `opening`, `certificate`, `reach`, `move_classes`), the plans' paths (`shortest_paths`, `hugging_path`, `extend`, `fill_gaps`, afterstates, `persistence`), and the certificate's (`requirements`, `spanning`, `best_tree`, `greedy_walk`, `shortcuts`, `field_arrival`, `stall_run`) |
+| [`fast.py`](fast.py) | Compiled kernels (Numba, optional): the searches over cells (`arrival`, `opening`, `certificate`, `reach`, `move_classes`), the plans' paths (`shortest_paths`, `hugging_path`, `extend`, `fill_gaps`, afterstates, `persistence`), free play's endgame (`certificate_step`, `exposed`, `safe_path`, `long_loop`, `loop_structure`, `tidy_walk`), and the certificate's (`requirements`, `spanning`, `best_tree`, `greedy_walk`, `shortcuts`, `field_arrival`, `stall_run`) |
 | [`__main__.py`](__main__.py) | `python -m snake_agent evaluate | solve | reproduce | train | assess | habits` |
